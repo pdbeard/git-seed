@@ -236,6 +236,26 @@ teardown() {
     [ "$(printf "%s\n" "$output" | grep -c .)" -eq 1 ]
 }
 
+@test "--recent N succeeds when the sorted list passes the 64 KB pipe buffer" {
+    # About 180 KB of sort output. A '.git' file is enough to count as a
+    # clone, and a stub git gives every repo a timestamp, so no real clones.
+    local label base="$SANDBOX/many" i
+    label="$(printf 'l%.0s' {1..200})"
+    local -a dirs=() gits=()
+    printf '[path %s]\n' "$base" > "$CONF"
+    for i in {1..600}; do
+        dirs+=("$base/$label/r$i"); gits+=("$base/$label/r$i/.git")
+        printf '%s  me/r%d\n' "$label" "$i" >> "$CONF"
+    done
+    mkdir -p "${dirs[@]}"; touch "${gits[@]}"
+    mkdir -p "$SANDBOX/stub"
+    printf '#!/bin/sh\necho 1700000000\n' > "$SANDBOX/stub/git"
+    chmod +x "$SANDBOX/stub/git"
+    PATH="$SANDBOX/stub:$PATH" run "$SEED" --conf "$CONF" --recent 5
+    [ "$status" -eq 0 ]
+    [ "$(printf "%s\n" "$output" | grep -c .)" -eq 5 ]
+}
+
 @test "--recent exits 1 for non-integer N" {
     run "$SEED" --conf "$CONF" --recent abc
     [ "$status" -eq 1 ]
@@ -257,6 +277,30 @@ teardown() {
 
     run "$SEED" --conf "$CONF" --recent 1
     [[ "$output" == *"/alpha" ]]
+    run "$SEED" --conf "$CONF" --recent 1 --mine
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"/beta" ]]
+}
+
+@test "--recent --mine uses each repo's identity and leaves out repos without your commits" {
+    # Work repos commit as work@test.com through includeIf. gitdir matches the
+    # resolved path, and macOS temp dirs sit behind a symlink.
+    local work
+    work="$(cd "$REPO_BASE/work" && pwd -P)"
+    printf '[includeIf "gitdir:%s/"]\n\tpath = %s/work.gitconfig\n' \
+        "$work" "$SANDBOX" >> "$SANDBOX/gitconfig"
+    printf '[user]\n\temail = work@test.com\n' > "$SANDBOX/work.gitconfig"
+
+    # beta has no commit by work@test.com yet.
+    run "$SEED" --conf "$CONF" --recent --mine
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"/alpha" ]]
+    [[ "$output" != *"/beta"* ]]
+
+    GIT_COMMITTER_DATE="@3900000000 +0000" git -C "$REPO_BASE/personal/alpha" \
+        commit -q --allow-empty -m home
+    GIT_COMMITTER_DATE="@4000000000 +0000" git -C "$REPO_BASE/work/beta" \
+        commit -q --allow-empty -m work
     run "$SEED" --conf "$CONF" --recent 1 --mine
     [ "$status" -eq 0 ]
     [[ "$output" == *"/beta" ]]
@@ -516,6 +560,58 @@ EOF
     ! grep -q "other" "$CONF"
 }
 
+@test "--scout skips a host that only ends in github.com" {
+    rm -rf "$REPO_BASE/personal/untracked"
+    _make_repo "$REPO_BASE/personal/other" "https://notgithub.com/someone/other.git"
+    run "$SEED" --conf "$CONF" --scout
+    [[ "$output" == *"not a GitHub repo"* ]]
+    ! grep -q "other" "$CONF"
+}
+
+@test "--scout does not search inside node_modules" {
+    _make_repo "$REPO_BASE/personal/alpha/node_modules/dep" "https://github.com/me/dep.git"
+    run "$SEED" --conf "$CONF" --scout
+    [ "$status" -eq 0 ]
+    ! grep -q "me/dep" "$CONF"
+}
+
+@test "--scout finds the header in a conf with CRLF line endings" {
+    printf '[path %s]\r\npersonal  pdbeard/alpha\r\n' "$REPO_BASE" > "$CONF"
+    run "$SEED" --conf "$CONF" --scout
+    [ "$status" -eq 0 ]
+    grep -q "^personal  pdbeard/untracked$" "$CONF"
+    [ "$(grep -c '^\[path' "$CONF")" -eq 1 ]
+}
+
+@test "--scout skips a folder whose label starts with '['" {
+    rm -rf "$REPO_BASE/personal/untracked"
+    _make_repo "$REPO_BASE/[old]/tool" "https://github.com/me/tool.git"
+    run "$SEED" --conf "$CONF" --scout
+    [[ "$output" == *"starts with '['"* ]]
+    ! grep -q "me/tool" "$CONF"
+    run "$SEED" --conf "$CONF" --status
+    [ "$status" -eq 0 ]
+}
+
+@test "--status reports BROKEN, and --dirty warns, when git cannot read a clone" {
+    # beta is dirty; without HEAD, git status fails instead of listing it.
+    rm "$REPO_BASE/work/beta/.git/HEAD"
+    run "$SEED" --conf "$CONF" --status
+    [[ "$output" == *"[BROKEN]"*"testorg/beta"*"git cannot read it"* ]]
+    [[ "$output" == *"broken: 1"* ]]
+    run "$SEED" --conf "$CONF" --dirty
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"testorg/beta: git cannot read"* ]]
+}
+
+@test "--scout handles a [path] with a trailing slash" {
+    printf '[path %s/]\npersonal  pdbeard/alpha\n' "$REPO_BASE" > "$CONF"
+    run "$SEED" --conf "$CONF" --scout
+    [ "$status" -eq 0 ]
+    [ "$(sed -n 3p "$CONF")" = "personal  pdbeard/untracked" ]
+    [ "$(grep -c '^\[path' "$CONF")" -eq 1 ]
+}
+
 # ── --list ────────────────────────────────────────────────────────────
 
 @test "--list exits 1 when gh is not on PATH" {
@@ -766,6 +862,27 @@ EOF
     [[ "$output" == *"behind: 1"* ]]
 }
 
+@test "--outdated lists a repo whose new commits are fetched but not pulled" {
+    _make_upstream_repo "$SANDBOX/origin.git" "$REPO_BASE/personal/behind"
+    git clone -q -b main "$SANDBOX/origin.git" "$SANDBOX/other" 2>/dev/null
+    git -C "$SANDBOX/other" commit -q --allow-empty -m "upstream work"
+    git -C "$SANDBOX/other" push -q origin HEAD:refs/heads/main
+    # As an editor's autofetch does: download, but do not pull.
+    git -C "$REPO_BASE/personal/behind" fetch -q
+    printf '[path %s]\npersonal  x/behind\n' "$REPO_BASE" > "$CONF"
+    run "$SEED" --conf "$CONF" --outdated
+    [[ "$output" == *"$REPO_BASE/personal/behind"* ]]
+    [[ "$output" == *"behind: 1"* ]]
+}
+
+@test "two entries with the same clone path: the second is warned about and not used" {
+    printf '[path %s]\npersonal  pdbeard/alpha\npersonal  someone/alpha\n' "$REPO_BASE" > "$CONF"
+    run "$SEED" --conf "$CONF" --status
+    [[ "$output" == *"Two entries use $REPO_BASE/personal/alpha. Not used: personal  someone/alpha"* ]]
+    ! grep -q '^\[[A-Z]*\] *someone/alpha' <<< "$output"
+    [[ "$output" == *"cloned: 1"* ]]
+}
+
 @test "--outdated does not update remote-tracking refs" {
     _make_upstream_repo "$SANDBOX/origin.git" "$REPO_BASE/personal/behind"
     git clone -q -b main "$SANDBOX/origin.git" "$SANDBOX/other" 2>/dev/null
@@ -873,6 +990,8 @@ WRAP
     grep -q "credential.https://github.com.helper= -c credential.https://github.com.helper=!" \
         "$SANDBOX/git.log"
     ! grep -q "credential.helper=" "$SANDBOX/git.log"
+    # The token reaches git through the environment, never its arguments (ps).
+    ! grep -q "SECRET" "$SANDBOX/git.log"
 }
 
 @test "--outdated skips a branch that tracks a local branch" {

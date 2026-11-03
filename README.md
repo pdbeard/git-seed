@@ -109,7 +109,7 @@ Path commands:
   --recent [N]     Print the paths of the N repos with the newest commits
                    (default 20).
   --mine           Use with --recent: count only commits by your git
-                   user.email.
+                   user.email. Show only repos with such commits.
   --dirty          Print the paths of repos with uncommitted changes.
   --outdated       Print the paths of repos whose remote has commits that you
                    did not pull. Connect to each remote. Print a summary
@@ -153,7 +153,7 @@ this order, and it shows the first state that applies:
 | State | Meaning |
 |---|---|
 | `MISSING` | The repo has no clone. The path does not exist, or it is an empty directory. `--sync` clones the repo. |
-| `BROKEN` | The path contains something that is not a git repo. git-seed does not change it. |
+| `BROKEN` | The path contains something that is not a git repo, or a clone that git cannot read. git-seed does not change it. |
 | `DIRTY` | The working tree has uncommitted changes. |
 | `AHEAD` | The working tree is clean, but some commits are not on the upstream branch. |
 | `OK` | The repo is cloned and clean, and all commits are on the upstream branch. |

@@ -50,8 +50,12 @@ load_auth() {
         token="$(gh auth token 2>/dev/null || true)"
     fi
     [[ -z "$token" ]] && return 0
+    # The token goes in the environment, not the helper text: command-line
+    # arguments are visible to every user on the machine through ps.
+    export GIT_SEED_TOKEN="$token"
+    # shellcheck disable=SC2016
     GIT_AUTH=(-c "credential.https://github.com.helper="
-              -c "credential.https://github.com.helper=!f() { echo username=x-access-token; echo password=$token; }; f")
+              -c 'credential.https://github.com.helper=!f() { echo username=x-access-token; echo "password=$GIT_SEED_TOKEN"; }; f')
 }
 
 # ── Parse conf ────────────────────────────────────────────────────
@@ -76,6 +80,14 @@ tilde() {
     fi
 }
 
+# Drops trailing slashes from the named variable ("/" stays "/"), so scout
+# can cut the base directory off the paths that find prints.
+trim_slashes() {
+    local -n _p="$1"
+    _p="${_p%"${_p##*[!/]}"}"
+    _p="${_p:-/}"
+}
+
 # A relative base would resolve against wherever the command is run from.
 require_absolute() {
     [[ "$1" == /* ]] && return 0
@@ -96,6 +108,7 @@ conf_header() {
         # the absolute-path check, instead of becoming "$HOMEbob/x".
         [[ "$HEADER_PATH" == \~ || "$HEADER_PATH" == \~/* ]] \
             && HEADER_PATH="$HOME${HEADER_PATH#\~}"
+        trim_slashes HEADER_PATH
         require_absolute "$HEADER_PATH" "[path] in $CONF"
         return 0
     fi
@@ -103,14 +116,16 @@ conf_header() {
     exit 1
 }
 
-# Calls: callback base_dir dir owner/repo
+# Calls: callback dest owner/repo, where dest is <base>/<label>/<repo name>.
 # Handles [path] sections, skips comments and blank lines,
-# warns on malformed entries. Entries above any [path] section
+# warns on malformed entries and on a second entry with the same dest (it
+# would only ever see the first entry's clone). Entries above any [path] section
 # use BASE_DIR as fallback. Main checks the file exists and its headers are
 # valid before any command runs, since an exit in here may only end a subshell.
 parse_conf() {
     local callback="$1"
-    local current_base="$BASE_DIR"
+    local current_base="$BASE_DIR" dest
+    local -A seen_dest=()
 
     while IFS= read -r line; do
         strip_conf_line line
@@ -136,7 +151,14 @@ parse_conf() {
             continue
         fi
 
-        "$callback" "$current_base" "$dir" "$repo" || true
+        dest="$current_base/$dir/${repo##*/}"
+        if [[ -n "${seen_dest[$dest]:-}" ]]; then
+            echo "[WARN]  Two entries use $dest. Not used: $line" >&2
+            continue
+        fi
+        seen_dest["$dest"]=1
+
+        "$callback" "$dest" "$repo" || true
     done < "$CONF"
 }
 
@@ -170,9 +192,7 @@ get_conf_paths() {
 
 # ── Sync callback (clone missing, pull existing) ──────────────────
 do_sync() {
-    local base_dir="$1" dir="$2" repo="$3"
-    local dest
-    dest="$base_dir/$dir/$(basename "$repo")"
+    local dest="$1" repo="$2"
 
     if [[ -e "$dest" ]] && ! is_empty_dir "$dest"; then
         # Never clone into or over an occupied path that is not a clone;
@@ -219,7 +239,7 @@ do_sync() {
         return
     fi
 
-    mkdir -p "$base_dir/$dir"
+    mkdir -p "${dest%/*}"
     echo "[CLONE] $repo → $dest"
     git ${GIT_AUTH[@]+"${GIT_AUTH[@]}"} clone "https://github.com/${repo}.git" "$dest" || {
         echo "[ERROR] Cannot clone $repo"
@@ -246,7 +266,8 @@ run_sync() {
 # ── Status callback ───────────────────────────────────────────────
 # States are mutually exclusive, evaluated in this order:
 #   MISSING  no clone (path absent, or present but empty)
-#   BROKEN   path occupied by something that is not a git repo
+#   BROKEN   path occupied by something that is not a git repo, or a clone
+#            that git cannot read
 #   DIRTY    uncommitted changes in the working tree
 #   AHEAD    tree clean, but commits are not yet on the upstream
 #   OK       cloned, clean, nothing unpushed
@@ -287,9 +308,7 @@ status_detail() {
 }
 
 do_status() {
-    local base_dir="$1" dir="$2" repo="$3"
-    local dest
-    dest="$base_dir/$dir/$(basename "$repo")"
+    local dest="$1" repo="$2"
 
     if [[ ! -e "$dest" ]] || is_empty_dir "$dest"; then
         printf "%-10s%s\n" "[MISSING]" "$repo"
@@ -303,8 +322,12 @@ do_status() {
         return
     fi
 
+    if ! inspect_repo "$dest"; then
+        printf "%-10s%-32s%s\n" "[BROKEN]" "$repo" "git cannot read it: $dest"
+        STATUS_BROKEN=$((STATUS_BROKEN + 1))
+        return
+    fi
     STATUS_CLONED=$((STATUS_CLONED + 1))
-    inspect_repo "$dest"
 
     local state detail
     detail="$(status_detail)"
@@ -328,8 +351,7 @@ do_status() {
 # ── Emit callback + shared helpers for frontend commands ──────────
 # Emits one TAB-separated "owner/repo<TAB>path" per manifest entry.
 do_emit() {
-    local base_dir="$1" dir="$2" repo="$3"
-    printf "%s\t%s/%s/%s\n" "$repo" "$base_dir" "$dir" "$(basename "$repo")"
+    printf "%s\t%s\n" "$2" "$1"
 }
 
 # Emit only entries backed by a real clone. Broken paths (a directory that
@@ -362,6 +384,8 @@ is_empty_dir() {
 #   REPO_CHANGES  count of uncommitted changes (modified, unmerged, untracked)
 #   REPO_AHEAD    commits not yet on the upstream branch
 #   REPO_UPSTREAM true when an upstream is configured
+# Returns 1 when git cannot read the repo (damaged .git, "dubious ownership"),
+# so a failure never reads as a clean repo.
 #
 # The '# branch.ab +N -M' header is absent when there is no upstream or HEAD
 # is detached; the behind count M is deliberately ignored, since it is only as
@@ -371,13 +395,15 @@ REPO_AHEAD=0
 REPO_UPSTREAM=false
 
 inspect_repo() {
-    local path="$1" line
+    local path="$1" line out
     REPO_CHANGES=0
     REPO_AHEAD=0
     REPO_UPSTREAM=false
 
+    out="$(git -C "$path" status --porcelain=v2 --branch 2>/dev/null)" || return 1
     while IFS= read -r line; do
         case "$line" in
+            "") ;;
             "# branch.ab "*)
                 REPO_UPSTREAM=true
                 local ab ahead
@@ -388,7 +414,7 @@ inspect_repo() {
             "#"*) ;;
             *) REPO_CHANGES=$((REPO_CHANGES + 1)) ;;
         esac
-    done < <(git -C "$path" status --porcelain=v2 --branch 2>/dev/null)
+    done <<< "$out"
 }
 
 # ── Picker shared by --browse / --open ───────────────────────────
@@ -499,34 +525,39 @@ where_repo() {
 
 # ── --recent ──────────────────────────────────────────────────────
 recent_repos() {
-    local n="$1"
-    local author_filter=""
-    if [[ "$RECENT_MINE" == true ]]; then
-        author_filter="$(git config --global user.email 2>/dev/null \
-            || git config user.email 2>/dev/null || true)"
-        if [[ -z "$author_filter" ]]; then
-            echo "[ERROR] --mine needs git user.email. Set it with: git config --global user.email <email>" >&2
-            return 1
-        fi
-    fi
-
-    emit_existing | while IFS=$'\t' read -r r p; do
-        local ts
-        if [[ -n "$author_filter" ]]; then
-            ts="$(git -C "$p" log -1 --author="$author_filter" --format=%ct 2>/dev/null || true)"
+    local n="$1" out
+    out="$(emit_existing | while IFS=$'\t' read -r r p; do
+        local ts email
+        if [[ "$RECENT_MINE" == true ]]; then
+            # Read per repo, so an includeIf identity (e.g. a work email)
+            # applies. A repo with none of your commits is left out.
+            email="$(git -C "$p" config user.email 2>/dev/null)" || continue
+            ts="$(git -C "$p" log -1 --author="$email" --format=%ct 2>/dev/null || true)"
+            [[ -z "$ts" ]] && continue
         else
             ts="$(git -C "$p" log -1 --format=%ct 2>/dev/null || true)"
+            [[ -z "$ts" ]] && ts=0
         fi
-        [[ -z "$ts" ]] && ts=0
         printf "%s\t%s\n" "$ts" "$p"
-    done | sort -rn | head -n "$n" | cut -f2
+    # awk reads to the end: 'head' would close the pipe early, and with
+    # pipefail the SIGPIPE to sort fails the command once output passes 64 KB.
+    done | sort -rn | awk -F'\t' -v n="$n" 'NR <= n { print $2 }')"
+
+    if [[ -z "$out" && "$RECENT_MINE" == true ]]; then
+        echo "[ERROR] No listed repo has a commit by your git user.email. Check it with: git config user.email" >&2
+        return 1
+    fi
+    if [[ -n "$out" ]]; then printf "%s\n" "$out"; fi
 }
 
 # ── --dirty ───────────────────────────────────────────────────────
 dirty_repos() {
     emit_existing | while IFS=$'\t' read -r r p; do
-        inspect_repo "$p"
-        if (( REPO_CHANGES > 0 )); then printf "%s\n" "$p"; fi
+        if ! inspect_repo "$p"; then
+            echo "[WARN]  $r: git cannot read $p" >&2
+        elif (( REPO_CHANGES > 0 )); then
+            printf "%s\n" "$p"
+        fi
     done
 }
 
@@ -600,7 +631,11 @@ outdated_repos() {
             continue
         fi
 
-        if [[ -n "$out" ]]; then
+        # A plain 'git fetch' (e.g. an editor's autofetch) may already have
+        # downloaded the commits: then only the tracking ref is ahead of HEAD.
+        local fetched
+        fetched="$(git -C "$path" rev-list --count 'HEAD..@{upstream}' 2>/dev/null)" || fetched=0
+        if [[ -n "$out" ]] || (( ${fetched:-0} > 0 )); then
             printf "%s\n" "$path"
             behind=$((behind + 1))
         fi
@@ -644,16 +679,18 @@ scout_insert_entry() {
              -v new_hdr="[path $(tilde "$search_dir")]" '
         {
             lines[NR] = $0
-            l = $0; sub(/#.*/, "", l); sub(/^[ \t]+/, "", l); sub(/[ \t]+$/, "", l)
+            # [[:space:]] as in strip_conf_line, so a CRLF "\r" is trimmed too.
+            l = $0; sub(/#.*/, "", l); sub(/^[[:space:]]+/, "", l); sub(/[[:space:]]+$/, "", l)
         }
-        l ~ /^\[path[ \t]+.+\]$/ {
-            p = l; sub(/^\[path[ \t]+/, "", p); sub(/\]$/, "", p)
+        l ~ /^\[path[[:space:]]+.+\]$/ {
+            p = l; sub(/^\[path[[:space:]]+/, "", p); sub(/\]$/, "", p)
             if (p == "~" || p ~ /^~\//) p = home substr(p, 2)
+            sub(/\/+$/, "", p); if (p == "") p = "/"
             in_section = (p == want && !header_line)
             if (in_section) header_line = NR
             next
         }
-        in_section && l ~ /[^ \t]/ { last_entry_line = NR }
+        in_section && l ~ /[^[:space:]]/ { last_entry_line = NR }
         END {
             insert_after = last_entry_line ? last_entry_line : header_line
             for (i = 1; i <= NR; i++) {
@@ -712,8 +749,9 @@ scout_collect_candidates() {
 
             # Conf fields are whitespace-separated and '#' starts a comment,
             # so a label containing either cannot be written as an entry.
-            if [[ "$dir" =~ [[:space:]#] ]]; then
-                echo "[WARN]  Not added: $(tilde "$repo_path"). Its label '$dir' contains whitespace or '#'." >&2
+            # A line that starts with '[' reads as a section header.
+            if [[ "$dir" =~ [[:space:]#] || "$dir" == \[* ]]; then
+                echo "[WARN]  Not added: $(tilde "$repo_path"). Its label '$dir' contains whitespace or '#', or starts with '['." >&2
                 continue
             fi
 
@@ -721,8 +759,10 @@ scout_collect_candidates() {
             # github.com. Repo names may contain dots (user/site.github.io).
             local remote owner_repo
             remote=$(git -C "$repo_path" remote get-url origin 2>/dev/null || true)
-            if [[ "$remote" =~ github\.com[:/]([^/]+/[^/]+)$ ]]; then
-                owner_repo="${BASH_REMATCH[1]%.git}"
+            # The host must be exactly github.com, not a look-alike such as
+            # notgithub.com, or --sync would clone an unrelated repo.
+            if [[ "$remote" =~ ^(https://|ssh://|git://)?([^@/]+@)?github\.com[:/]([^/]+/[^/]+)$ ]]; then
+                owner_repo="${BASH_REMATCH[3]%.git}"
             else
                 echo "[WARN]  Not added: $(tilde "$repo_path"). Its origin is not a GitHub repo." >&2
                 continue
@@ -739,7 +779,9 @@ scout_collect_candidates() {
 
             printf "%s\t%s\t%s\t%s\t%s\n" \
                 "$owner_repo" "$dir" "$search_dir" "$repo_path" "$remote"
-        done < <(find "$search_dir" -name ".git" -type d -prune 2>/dev/null | sort)
+        # node_modules can hold huge trees and never holds a clone to list.
+        done < <(find "$search_dir" -name node_modules -prune \
+                 -o -name ".git" -type d -prune -print 2>/dev/null | sort)
     done < <(for p in "${!CONF_PATHS[@]}"; do printf "%s\t%s\n" "${#p}" "$p"; done \
         | sort -rn | cut -f2-)
 }
@@ -873,7 +915,7 @@ Path commands:
   --recent [N]     Print the paths of the N repos with the newest commits
                    (default 20).
   --mine           Use with --recent: count only commits by your git
-                   user.email.
+                   user.email. Show only repos with such commits.
   --dirty          Print the paths of repos with uncommitted changes.
   --outdated       Print the paths of repos whose remote has commits that you
                    did not pull. Connect to each remote. Print a summary
@@ -977,6 +1019,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 [[ -z "$COMMAND" ]] && usage && exit 0
+trim_slashes BASE_DIR
 
 # Reject flags that would otherwise be accepted and silently ignored.
 if [[ "$RECENT_MINE" == true && "$COMMAND" != "recent" ]]; then
