@@ -127,19 +127,15 @@ without the user editing the config file by hand.
 
 ```bash
 git-seed --remove pdbeard/old-repo
-git-seed --remove pdbeard/old-repo --delete-local
 ```
 
-- Default: removes the entry from `repos.conf` only. Local clone is untouched.
-- `--delete-local`: also deletes the local clone directory. Requires explicit flag —
-  destructive operations should never be the default.
+- Removes the entry from `repos.conf` only. Local clone is untouched.
 - Exits non-zero if the entry is not found.
-- Prints `[REMOVED] owner/repo` on success, `[WARN] local clone kept at <path>` unless
-  `--delete-local` was passed.
+- Prints `[REMOVED] owner/repo` and `local clone kept at <path>` on success.
 
-**Safety.** Before deleting the local clone, check for uncommitted changes (with
-`git status --porcelain`). If dirty, abort with `[ERROR]` and require `--force` to
-override. Never silently delete a dirty working tree.
+**Rejected: `--delete-local`.** Deleting a clone can destroy uncommitted changes,
+unpushed commits on any branch, stashes and ignored files. The printed path lets the
+user delete the clone themselves.
 
 ---
 
@@ -188,7 +184,8 @@ you actually expect before choosing any of the following:
 
 **Update.** `--status` now gets dirty state and the unpushed count from a single
 `git status --porcelain=v2 --branch` per repo, so adding upstream awareness cost
-no additional invocations. The per-repo count is one git process, unchanged.
+no additional invocations. The per-repo count is one git process, unchanged, except
+that a branch with no upstream needs a second one to count its unpushed commits.
 Network checks live in `--outdated`, which is deliberately a separate,
 explicitly triggered command — the fast path stays offline.
 
@@ -206,5 +203,5 @@ widget is built, since the answer could change what the widget asks for.
 2. `--repo` targeting — enables all per-repo UI actions; single change to
    `parse_conf` / `emit_existing`.
 3. `--add` — reuses existing `scout_insert_entry`; low effort.
-4. `--remove` — new logic, highest risk (config file changes and optional file deletion);
+4. `--remove` — new logic, highest risk (config file changes);
    implement last.

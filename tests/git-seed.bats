@@ -12,6 +12,8 @@ _make_repo() {
     echo "# $(basename "$path")" > "$path/README.md"
     git -C "$path" add .
     git -C "$path" commit -qm "$msg"
+    # As in a real clone, the remote already has the commit.
+    git -C "$path" update-ref refs/remotes/origin/main HEAD
 }
 
 # Gives a repo a local bare origin and makes its branch track it, so it has
@@ -814,7 +816,41 @@ _make_upstream_repo() {
     [[ "$output" == *"1 change, 1 unpushed"* ]]
 }
 
-@test "--status stays OK and notes when no upstream is configured" {
+@test "--status reports AHEAD for local-only commits on a branch with no upstream" {
+    git -C "$REPO_BASE/personal/alpha" commit -q --allow-empty -m local-only
+    run "$SEED" --conf "$CONF" --status
+    [[ "$output" == *"[AHEAD]   pdbeard/alpha"*"1 unpushed, no upstream"* ]]
+    [[ "$output" == *"ahead: 1"* ]]
+}
+
+@test "--status reports OK for a new repo with no commits" {
+    git init -q "$REPO_BASE/personal/empty"
+    echo "personal  x/empty" >> "$CONF"
+    run "$SEED" --conf "$CONF" --status
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"[OK]      x/empty"* ]]
+}
+
+@test "--status counts local-only commits in a repo that has a file named HEAD" {
+    local repo="$REPO_BASE/personal/alpha"
+    echo x > "$repo/HEAD"
+    git -C "$repo" add .
+    git -C "$repo" commit -qm local-only
+    run "$SEED" --conf "$CONF" --status
+    [[ "$output" == *"[AHEAD]   pdbeard/alpha"*"1 unpushed, no upstream"* ]]
+}
+
+@test "--status reports BROKEN when git cannot count the unpushed commits" {
+    local repo="$REPO_BASE/personal/alpha" parent
+    git -C "$repo" commit -q --allow-empty -m second
+    parent="$(git -C "$repo" rev-parse HEAD)"
+    git -C "$repo" commit -q --allow-empty -m third
+    rm -f "$repo/.git/objects/${parent:0:2}/${parent:2}"
+    run "$SEED" --conf "$CONF" --status
+    [[ "$output" == *"[BROKEN]  pdbeard/alpha"* ]]
+}
+
+@test "--status stays OK with no upstream when a remote branch has the commits" {
     run "$SEED" --conf "$CONF" --status
     [[ "$output" == *"[OK]"* ]]
     [[ "$output" == *"no upstream"* ]]
@@ -896,6 +932,26 @@ personal  x/behind
 EOF
     run "$SEED" --conf "$CONF" --outdated
     [ "$(git -C "$REPO_BASE/personal/behind" rev-parse origin/main)" = "$before" ]
+}
+
+@test "--outdated checks the other repos, then exits 1, when a remote fails" {
+    local bare
+    bare="$(_track_upstream "$REPO_BASE/personal/alpha")"
+    _track_upstream "$REPO_BASE/work/beta" >/dev/null
+    rm -rf "$bare"
+    run "$SEED" --conf "$CONF" --outdated
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"[ERROR] pdbeard/alpha"* ]]
+    [[ "$output" == *"checked: 2"*"cannot check: 1"* ]]
+}
+
+@test "--outdated names the branch and shows git's error when the remote branch is deleted" {
+    local bare
+    bare="$(_track_upstream "$REPO_BASE/personal/alpha")"
+    git -C "$bare" update-ref -d refs/heads/main
+    run "$SEED" --conf "$CONF" --outdated
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"pdbeard/alpha: cannot check main on origin"*"refs/heads/main"* ]]
 }
 
 @test "--outdated skips repos with no upstream" {
@@ -1002,7 +1058,7 @@ WRAP
     printf '[path %s]\npersonal  pdbeard/alpha\n' "$REPO_BASE" > "$CONF"
     run "$SEED" --conf "$CONF" --outdated
     [ "$status" -eq 0 ]
-    [[ "$output" != *"cannot connect"* ]]
+    [[ "$output" != *"cannot check"* ]]
     [[ "$output" == *"no upstream: 1"* ]]
 }
 

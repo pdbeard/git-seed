@@ -1,9 +1,14 @@
 # git-seed
 
 git-seed is a bash script that keeps a set of GitHub repositories on your computer
-up to date. You list the repositories in a config file. git-seed clones the missing
-repositories and pulls the cloned repositories. It also finds repositories that are
-not in the list.
+up to date. You list the repositories in a plain-text config file.
+
+- **Sync.** git-seed clones the missing repositories and pulls the cloned
+  repositories.
+- **Scout.** git-seed finds repositories on your computer that are not in the list,
+  and asks which to add.
+- **Safe defaults.** git-seed pulls fast-forward only. It never clones into a
+  directory that contains other files.
 
 ## Terms
 
@@ -113,7 +118,7 @@ Path commands:
   --dirty          Print the paths of repos with uncommitted changes.
   --outdated       Print the paths of repos whose remote has commits that you
                    did not pull. Connect to each remote. Print a summary
-                   on stderr.
+                   on stderr. Exit with status 1 if a check fails.
   --open [editor]  Select a repo as --browse does, then open it in the
                    editor. Default: $EDITOR, then code, then vim.
 
@@ -155,8 +160,8 @@ this order, and it shows the first state that applies:
 | `MISSING` | The repo has no clone. The path does not exist, or it is an empty directory. `--sync` clones the repo. |
 | `BROKEN` | The path contains something that is not a git repo, or a clone that git cannot read. git-seed does not change it. |
 | `DIRTY` | The working tree has uncommitted changes. |
-| `AHEAD` | The working tree is clean, but some commits are not on the upstream branch. |
-| `OK` | The repo is cloned and clean, and all commits are on the upstream branch. |
+| `AHEAD` | The working tree is clean, but some commits are not on the upstream branch. If there is no upstream branch: some commits are not on any remote branch. |
+| `OK` | The repo is cloned and clean, and has no unpushed commits. |
 
 ```
 [OK]      pdbeard/alpha
@@ -172,6 +177,10 @@ this order, and it shows the first state that applies:
 For a `DIRTY` repo, the detail column also shows the number of unpushed commits.
 The more urgent state does not hide this number.
 
+If you check out a tag, `--status` can show `AHEAD` although the remote has the
+commits. This occurs if the commits are not on a remote branch. git-seed does not
+examine tags, because a tag can also be only on your computer.
+
 `--status` does not connect to a remote. It does not show the commits that other
 people pushed. To find these commits, use `--outdated`.
 
@@ -185,7 +194,10 @@ git-seed --outdated | xargs -I{} git -C {} pull --ff-only    # pull them
 `--outdated` asks the remote of each repo if the upstream branch has commits that
 you do not have. It connects to the network, but it does not change your clones. It
 does not update the remote-tracking refs, so the `--status` output stays the same.
-`--outdated` skips repos that have no upstream branch.
+`--outdated` skips repos that have no upstream branch. If it cannot check a
+repo, it shows the error from git, continues with the other repos, and then exits
+with status 1. This occurs if there is no connection to the remote, or if the branch
+was deleted on the remote.
 
 ## Authentication
 
@@ -210,14 +222,13 @@ credential helpers, for example a keychain.
 
 ## Known limitations
 
-- **Token visibility.** git-seed gives the token to git in a
-  `git -c credential...helper=...` argument. For a short time, other users on the
-  same computer can see this argument in the process list. On a personal computer,
-  this is acceptable. On a shared computer, do not give git-seed a token: unset
-  `GITHUB_TOKEN`, and do not log in to `gh`. Without a token, git-seed cannot clone
-  private repos. Clone them yourself with SSH. git-seed then pulls them.
+- **Token visibility.** git-seed gives the token to git in an environment variable,
+  not in a command-line argument. Other users cannot see it in the process list.
+  But the administrator, and other programs that run as your user, can read it while
+  git-seed runs.
 - **One git process at a time.** `--status`, `--dirty` and `--recent` run git one
-  time for each repo, one repo after the other. This is fast enough for interactive
+  time for each repo, one repo after the other. (`--status` and `--dirty` run git
+  a second time for a repo with no upstream branch.) This is fast enough for interactive
   use, but it is slower with many repos. `--outdated` also connects to the network
   one time for each repo. For this reason, it is a separate command and not a part
   of `--status`.

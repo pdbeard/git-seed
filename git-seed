@@ -269,7 +269,8 @@ run_sync() {
 #   BROKEN   path occupied by something that is not a git repo, or a clone
 #            that git cannot read
 #   DIRTY    uncommitted changes in the working tree
-#   AHEAD    tree clean, but commits are not yet on the upstream
+#   AHEAD    tree clean, but commits are not yet on the upstream (or, with no
+#            upstream, on any remote branch)
 #   OK       cloned, clean, nothing unpushed
 # Unpushed commits are reported for DIRTY repos too, in the detail column,
 # so the count is never hidden by the more urgent state.
@@ -378,11 +379,13 @@ is_empty_dir() {
 }
 
 # One 'git status --porcelain=v2 --branch' answers both questions we ask of a
-# clone, so inspecting a repo costs a single git invocation.
+# clone, so inspecting a repo costs a single git invocation. Only a branch
+# without an upstream needs a second one, to count its unpushed commits.
 #
 # Sets, for the caller:
 #   REPO_CHANGES  count of uncommitted changes (modified, unmerged, untracked)
-#   REPO_AHEAD    commits not yet on the upstream branch
+#   REPO_AHEAD    commits not yet on the upstream branch or, with no upstream,
+#                 not on any remote-tracking branch
 #   REPO_UPSTREAM true when an upstream is configured
 # Returns 1 when git cannot read the repo (damaged .git, "dubious ownership"),
 # so a failure never reads as a clean repo.
@@ -395,7 +398,7 @@ REPO_AHEAD=0
 REPO_UPSTREAM=false
 
 inspect_repo() {
-    local path="$1" line out
+    local path="$1" line out has_commits=true
     REPO_CHANGES=0
     REPO_AHEAD=0
     REPO_UPSTREAM=false
@@ -404,6 +407,7 @@ inspect_repo() {
     while IFS= read -r line; do
         case "$line" in
             "") ;;
+            "# branch.oid (initial)") has_commits=false ;;
             "# branch.ab "*)
                 REPO_UPSTREAM=true
                 local ab ahead
@@ -415,6 +419,13 @@ inspect_repo() {
             *) REPO_CHANGES=$((REPO_CHANGES + 1)) ;;
         esac
     done <<< "$out"
+
+    # Without this, commits that exist only on this computer would read as OK.
+    # A new repo with no commits has no HEAD to count from. The final '--' keeps
+    # git from confusing HEAD with a file of that name.
+    if [[ "$REPO_UPSTREAM" == false && "$has_commits" == true ]]; then
+        REPO_AHEAD="$(git -C "$path" rev-list --count HEAD --not --remotes -- 2>/dev/null)" || return 1
+    fi
 }
 
 # ── Picker shared by --browse / --open ───────────────────────────
@@ -592,6 +603,7 @@ open_repo() {
 # nothing at all when up to date, so emptiness is the whole answer — no output
 # parsing, and therefore no dependence on git's wording or the locale. It
 # contacts the network but does not update refs, so --status stays unaffected.
+# Exits non-zero when any check failed, so scripts and cron can tell.
 outdated_repos() {
     local checked=0 behind=0 failed=0 skipped=0
     load_auth
@@ -626,7 +638,9 @@ outdated_repos() {
             "$merge:refs/remotes/$remote/${merge#refs/heads/}" 2>&1)" || status=$?
 
         if (( status != 0 )); then
-            echo "[ERROR] $repo: cannot connect to $remote" >&2
+            # Not always the network: the branch may be deleted on the remote.
+            echo "[ERROR] $repo: cannot check ${merge#refs/heads/} on $remote:" >&2
+            printf "%s\n" "$out" | sed 's/^/        /' >&2
             failed=$((failed + 1))
             continue
         fi
@@ -644,11 +658,12 @@ outdated_repos() {
     echo "" >&2
     printf "  checked: %d  behind: %d" "$checked" "$behind" >&2
     if (( skipped > 0 )); then printf "  no upstream: %d" "$skipped" >&2; fi
-    if (( failed > 0 )); then printf "  cannot connect: %d" "$failed" >&2; fi
+    if (( failed > 0 )); then printf "  cannot check: %d" "$failed" >&2; fi
     printf "\n" >&2
     if (( behind > 0 )); then
         echo "[HINT] Try: git-seed --outdated | xargs -I{} git -C {} pull --ff-only" >&2
     fi
+    (( failed == 0 ))
 }
 
 # ── Scout: insert helper ──────────────────────────────────────────
@@ -919,7 +934,7 @@ Path commands:
   --dirty          Print the paths of repos with uncommitted changes.
   --outdated       Print the paths of repos whose remote has commits that you
                    did not pull. Connect to each remote. Print a summary
-                   on stderr.
+                   on stderr. Exit with status 1 if a check fails.
   --open [editor]  Select a repo as --browse does, then open it in the
                    editor. Default: \$EDITOR, then code, then vim.
 
